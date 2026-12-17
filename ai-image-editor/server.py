@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, PngImagePlugin
 
+from compose import composite, crop_box_for, grow_mask
 from models import DEFAULT_MODEL, MODELS, QUANT_MODES, model_defaults
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,19 @@ log = logging.getLogger("editor")
 MAX_UPLOAD_BYTES = 60 * 1024 * 1024
 MAX_INPUT_PIXELS = 40_000_000
 Image.MAX_IMAGE_PIXELS = MAX_INPUT_PIXELS * 2
+THUMB_SIZE = 320
+
+# Added to instructions when the realism helper is on. Worded so it never fights the instruction.
+REALISM_HINT = (
+    "Make the result look like a real, unedited photograph that matches the original's lighting, "
+    "colours, sharpness and grain, and leave everything the instruction does not mention unchanged."
+)
+
+# Zooming in: after a quick pass shows the change is local (jeans, a shirt, hair), the area is edited
+# again on its own so the model spends its full resolution there instead of on the whole photo.
+ZOOM_MAX_AREA = 0.55  # only when the crop is at most this share of the photo...
+ZOOM_MIN_GAIN = 1.3  # ...and gives at least this much more detail than editing the whole photo
+ZOOM_GROW = 0.03  # widen the quick pass's change area by this share of the photo before zooming in
 
 
 @dataclass
@@ -45,6 +59,11 @@ class Job:
     quant: str = "auto"
     images: list[Image.Image] = field(default_factory=list)
     instructions: list[str] = field(default_factory=list)
+    mask: Image.Image | None = None  # "L", size of images[0]; white = may change
+    preset: str = "best"
+    keep_untouched: bool = True
+    realism: bool = True
+    zoom: bool = True
     negative_prompt: str = ""
     steps: int | None = None
     guidance: float | None = None
@@ -136,7 +155,7 @@ class Worker:
                     job.message = "Failed"
             finally:
                 job.finished = time.time()
-                job.images = []  # free memory
+                job.images, job.mask = [], None  # free memory
 
     @staticmethod
     def _reporter(job: Job):
@@ -159,36 +178,96 @@ class Worker:
 
         job.state = "running"
         current = job.images[0]
-        refs = job.images[1:]
         n = len(job.instructions)
         for i, instruction in enumerate(job.instructions):
             job.part = i
-            job.step, job.total_steps, job.fraction = 0, 0, 0.0
-            job.message = f"Editing ({i + 1}/{n})…" if n > 1 else "Editing…"
-
-            def on_step(step: int, total: int) -> None:
-                job.step, job.total_steps = step, total
-                job.fraction = step / total if total else None
-                prefix = f"Instruction {i + 1}/{n}: " if n > 1 else ""
-                job.message = f"{prefix}step {step} / {total}"
-
+            prefix = f"Instruction {i + 1}/{n}: " if n > 1 else ""
+            prompt = instruction.strip()
+            if job.realism:
+                prompt = prompt.rstrip(".!") + ". " + REALISM_HINT
             t0 = time.time()
-            image = self.engine.edit(
-                [current, *refs],
-                instruction,
-                negative_prompt=job.negative_prompt,
-                steps=job.steps,
-                guidance=job.guidance,
-                seed=job.seed,
-                megapixels=job.megapixels,
-                on_step=on_step,
-                cancel=job.cancel,
-            )
-            job.results.append(self._save(job, image, instruction, i, time.time() - t0))
-            current = image.convert("RGB")
+            result, zoom = self._apply(job, current, prompt, prefix)
+            job.results.append(self._save(job, result, instruction, i, time.time() - t0, zoom))
+            current = result.image
         job.state, job.message, job.fraction = "done", "Done", 1.0
 
-    def _save(self, job: Job, image: Image.Image, instruction: str, index: int, seconds: float) -> dict:
+    def _apply(self, job: Job, current: Image.Image, prompt: str, prefix: str):
+        """Apply one instruction. Returns the composite and how much it zoomed in (None if it didn't)."""
+        final = {"preset": job.preset, "steps": job.steps, "guidance": job.guidance}
+        if job.mask is not None:
+            # Painted area: edit a crop around it, so the model spends its ~1 megapixel there.
+            box = crop_box_for(job.mask)
+            return self._pass(job, current, prompt, box=box, allowed=job.mask, label=prefix, **final), None
+        if not (job.keep_untouched and job.zoom) or self._zoom_gain(job, current, None) < ZOOM_MIN_GAIN:
+            return self._pass(job, current, prompt, box=None, allowed=None, label=prefix, **final), None
+
+        # Quick pass over the whole photo to find out what the instruction changes.
+        quick = "fast"
+        same = quick == job.preset
+        first = self._pass(job, current, prompt, box=None, allowed=None, preset=quick,
+                           steps=job.steps if same else None, guidance=job.guidance if same else None,
+                           label=prefix + ("" if same else "quick look, "))
+        if first.mode == "composited" and first.area is not None:
+            area = grow_mask(first.area, ZOOM_GROW)
+            box = crop_box_for(area, pad=0.2, min_side=0.3)
+            if box:
+                share = (box[2] - box[0]) * (box[3] - box[1]) / (current.width * current.height)
+                gain = self._zoom_gain(job, current, box)
+                if share <= ZOOM_MAX_AREA and gain >= ZOOM_MIN_GAIN:
+                    result = self._pass(job, current, prompt, box=box, allowed=area,
+                                        label=prefix + f"close-up ({gain:.1f}× detail), ", **final)
+                    if result.mode != "unchanged":
+                        return result, gain
+        if same:
+            return first, None
+        # The change covers most of the photo: render the whole photo with the chosen quality.
+        return self._pass(job, current, prompt, box=None, allowed=None, label=prefix, **final), None
+
+    @staticmethod
+    def _zoom_gain(job: Job, current: Image.Image, box) -> float:
+        """How many times more detail editing `box` gets than editing the whole photo."""
+        from engine import target_size
+
+        W, H = current.size
+        full = target_size((W, H), job.megapixels)
+        whole = W / full[0]  # photo pixels per model pixel when editing the whole photo
+        if box is None:
+            return whole
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        crop = target_size((bw, bh), job.megapixels)
+        return whole / max(1.0, bw / crop[0])
+
+    def _pass(self, job: Job, current: Image.Image, prompt: str, *, box, allowed, preset: str,
+              steps: int | None, guidance: float | None, label: str):
+        from engine import target_size
+
+        region = current.crop(box) if box else current
+        size = target_size(region.size, job.megapixels)
+        job.step, job.total_steps, job.fraction = 0, 0, 0.0
+        job.message = f"{label}starting…"
+
+        def on_step(step: int, total: int) -> None:
+            job.step, job.total_steps = step, total
+            job.fraction = step / total if total else None
+            job.message = f"{label}step {step} / {total}"
+
+        edited = self.engine.edit(
+            [region.resize(size, Image.LANCZOS), *job.images[1:]],
+            prompt,
+            preset=preset,
+            negative_prompt=job.negative_prompt,
+            steps=steps,
+            guidance=guidance,
+            seed=job.seed,
+            size=size,
+            on_step=on_step,
+            cancel=job.cancel,
+        )
+        job.message = "Blending the edit into your photo…"
+        return composite(current, edited, box=box, allowed=allowed, keep_untouched=job.keep_untouched)
+
+    def _save(self, job: Job, result, instruction: str, index: int, seconds: float, zoom: float | None) -> dict:
+        image = result.image
         self.outputs.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         name = f"{stamp}_{job.id[:6]}_{index + 1}.png"
@@ -197,22 +276,47 @@ class Worker:
         info = {
             "instruction": instruction,
             "model": job.model,
-            "quant": status.get("quant") or job.quant,
+            "preset": job.preset,
+            "precision": status.get("quant") or job.quant,
             "seed": str(job.seed),
-            "steps": str(job.steps or (status.get("defaults") or {}).get("steps") or "auto"),
+            "steps": str(job.steps or "auto"),
+            "changed": f"{result.changed:.4f}",
+            "zoom": f"{zoom:.2f}" if zoom else "none",
+            "mode": result.mode,
         }
         for k, v in info.items():
             meta.add_text(f"editor:{k}", v)
-        image.save(self.outputs / name, pnginfo=meta)
+        image.save(self.outputs / name, pnginfo=meta, compress_level=4)
+        self._thumb(image, name)
         return {
             "url": f"/outputs/{name}",
+            "thumb": f"/outputs/thumbs/{name}.jpg",
             "name": name,
             "instruction": instruction,
             "width": image.width,
             "height": image.height,
             "seed": job.seed,
             "seconds": round(seconds, 1),
+            "changed": round(result.changed, 4),
+            "mode": result.mode,
+            "zoom": round(zoom, 1) if zoom else None,
         }
+
+    def _thumb(self, image: Image.Image, name: str) -> Path:
+        thumbs = self.outputs / "thumbs"
+        thumbs.mkdir(parents=True, exist_ok=True)
+        t = image.convert("RGB")
+        t.thumbnail((THUMB_SIZE, THUMB_SIZE), Image.LANCZOS)
+        path = thumbs / f"{name}.jpg"
+        t.save(path, quality=85)
+        return path
+
+
+def _num(value: str | None) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except ValueError:
+        return None
 
 
 def read_upload(data: bytes, label: str) -> Image.Image:
@@ -277,6 +381,7 @@ def create_app(worker: Worker, outputs: Path) -> FastAPI:
                     "max_refs": m.max_refs,
                     "gated": m.gated,
                     "speedup_lora": m.lora is not None,
+                    "has_best": m.best is not None,
                     "defaults": model_defaults(m),
                 }
                 for m in MODELS.values()
@@ -287,8 +392,13 @@ def create_app(worker: Worker, outputs: Path) -> FastAPI:
     async def create_job(
         image: UploadFile = File(...),
         refs: list[UploadFile] = File(default=[]),
+        mask: UploadFile | None = File(None),
         instructions: str = Form(...),
         step_by_step: bool = Form(False),
+        preset: str = Form("best"),
+        keep_untouched: bool = Form(True),
+        realism: bool = Form(True),
+        zoom: bool = Form(True),
         model: str = Form(DEFAULT_MODEL),
         quant: str = Form("auto"),
         negative_prompt: str = Form(""),
@@ -300,19 +410,33 @@ def create_app(worker: Worker, outputs: Path) -> FastAPI:
         if model not in MODELS:
             raise HTTPException(400, f"Unknown model {model}")
         if quant not in QUANT_MODES:
-            raise HTTPException(400, f"Unknown quality mode {quant}")
+            raise HTTPException(400, f"Unknown precision mode {quant}")
+        if preset not in ("fast", "best"):
+            raise HTTPException(400, f"Unknown preset {preset}")
         parts = split_instructions(instructions, step_by_step)
         if not parts or not parts[0]:
             raise HTTPException(400, "Write an instruction first")
         if len(parts) > 20:
             raise HTTPException(400, "At most 20 instructions in step-by-step mode")
         spec = MODELS[model]
+        if spec.best is None:
+            preset = "fast"  # this model has a single setting
         if len(refs) > spec.max_refs:
             raise HTTPException(400, f"{spec.label} takes at most {spec.max_refs} reference images")
 
         images = [read_upload(await image.read(), "the image")]
         for i, ref in enumerate(refs):
             images.append(read_upload(await ref.read(), f"reference image {i + 1}"))
+        mask_image = None
+        if mask is not None:
+            data = await mask.read()
+            if data:
+                try:
+                    m = Image.open(io.BytesIO(data)).convert("L").resize(images[0].size, Image.BILINEAR)
+                except Exception:
+                    raise HTTPException(400, "Could not read the painted area") from None
+                if m.getbbox() is not None:
+                    mask_image = m
 
         def opt_int(v: str, lo: int, hi: int, name: str) -> int | None:
             if not v.strip():
@@ -344,6 +468,11 @@ def create_app(worker: Worker, outputs: Path) -> FastAPI:
             model=model,
             quant=quant,
             images=images,
+            mask=mask_image,
+            preset=preset,
+            keep_untouched=keep_untouched,
+            realism=realism,
+            zoom=zoom,
             instructions=parts,
             negative_prompt=negative_prompt,
             steps=opt_int(steps, 1, 150, "Steps"),
@@ -384,13 +513,19 @@ def create_app(worker: Worker, outputs: Path) -> FastAPI:
             try:
                 with Image.open(p) as im:
                     text = getattr(im, "text", {}) or {}
+                    if not (outputs / "thumbs" / f"{p.name}.jpg").exists():
+                        worker._thumb(im, p.name)
                     items.append({
                         "url": f"/outputs/{p.name}",
+                        "thumb": f"/outputs/thumbs/{p.name}.jpg",
                         "name": p.name,
                         "instruction": text.get("editor:instruction", ""),
                         "seed": text.get("editor:seed"),
                         "width": im.width,
                         "height": im.height,
+                        "mode": text.get("editor:mode"),
+                        "changed": _num(text.get("editor:changed")),
+                        "zoom": round(z, 1) if (z := _num(text.get("editor:zoom"))) else None,
                     })
             except Exception:
                 continue

@@ -3,23 +3,30 @@
 const $ = (id) => document.getElementById(id);
 const els = {
   status: $("status"), drop: $("drop"), file: $("file"), inputPreview: $("inputPreview"), dropHint: $("dropHint"),
-  refsRow: $("refsRow"), refs: $("refs"), addRef: $("addRef"), refFile: $("refFile"),
-  instructions: $("instructions"), stepByStep: $("stepByStep"), run: $("run"), cancel: $("cancel"),
-  model: $("model"), modelInfo: $("modelInfo"), quant: $("quant"), size: $("size"), steps: $("steps"),
-  guidance: $("guidance"), seed: $("seed"), reuseSeed: $("reuseSeed"), randomSeed: $("randomSeed"),
+  paintWrap: $("paintWrap"), paint: $("paint"), paintBar: $("paintBar"), paintToggle: $("paintToggle"),
+  paintTools: $("paintTools"), brush: $("brush"), paintUndo: $("paintUndo"), paintClear: $("paintClear"),
+  changeImage: $("changeImage"), paintHint: $("paintHint"),
+  refsRow: $("refsRow"), refs: $("refs"), refsHint: $("refsHint"), addRef: $("addRef"), refFile: $("refFile"),
+  instructions: $("instructions"), keepRest: $("keepRest"), stepByStep: $("stepByStep"),
+  presetRow: $("presetRow"), presetHint: $("presetHint"), run: $("run"), cancel: $("cancel"),
+  model: $("model"), modelInfo: $("modelInfo"), realism: $("realism"), zoom: $("zoom"), quant: $("quant"), size: $("size"),
+  steps: $("steps"), guidance: $("guidance"), seed: $("seed"), reuseSeed: $("reuseSeed"), randomSeed: $("randomSeed"),
   negWrap: $("negWrap"), negative: $("negative"), unload: $("unload"),
   view: $("view"), empty: $("empty"), progress: $("progress"), barFill: $("barFill"), progressText: $("progressText"),
   compareTag: $("compareTag"), meta: $("meta"), compare: $("compare"), useAsInput: $("useAsInput"),
-  download: $("download"), error: $("error"), history: $("history"),
+  download: $("download"), notice: $("notice"), error: $("error"), history: $("history"),
 };
+const presetButtons = [...document.querySelectorAll(".seg button")];
 
 const state = {
   info: null,
-  input: null,        // {blob, url}
+  input: null,        // {blob, url, width, height}
   refs: [],           // [{blob, url}]
+  strokes: [],        // [{r, pts: [[x, y], ...]}] in 0..1 image coordinates; r relative to image width
+  painting: false,
+  preset: "best",
   jobId: null,
   current: null,      // history item shown in the viewer
-  history: [],        // [{url, name, instruction, width, height, seed, seconds, source}]
 };
 
 const store = {
@@ -33,9 +40,10 @@ function spec() {
   return state.info?.models.find((m) => m.key === els.model.value);
 }
 
-function effectiveDefaults(m) {
+function presetDefaults(m) {
   const loaded = state.info?.loaded;
-  return loaded && loaded.model === m.key && loaded.defaults ? loaded.defaults : m.defaults;
+  const d = loaded && loaded.model === m.key && loaded.defaults ? loaded.defaults : m.defaults;
+  return d[state.preset] || d.fast;
 }
 
 async function loadInfo() {
@@ -51,6 +59,10 @@ async function loadInfo() {
     els.quant.value = store.get("quant", "auto");
     els.size.value = store.get("size", "1");
     els.stepByStep.checked = store.get("stepByStep", false);
+    els.keepRest.checked = store.get("keepRest", true);
+    els.realism.checked = store.get("realism", true);
+    els.zoom.checked = store.get("zoom", true);
+    setPreset(store.get("preset", "best"));
   }
   renderStatus();
   renderModel();
@@ -65,7 +77,7 @@ function renderStatus() {
     const quant = { nf4: "4-bit", int8: "8-bit", bf16: "full precision" }[loaded.quant] || loaded.quant;
     const place = { gpu: "all on GPU", model: "swapping parts to RAM", group: "streaming from RAM", demo: "demo" }[loaded.placement] || loaded.placement;
     modelText = `<b>${esc(m ? m.label : loaded.model)}</b> loaded · ${quant} · ${place}`;
-    if (loaded.lora === false && m?.speedup_lora) modelText += " · speed-up LoRA failed, using full steps";
+    if (loaded.lora === false && m?.speedup_lora) modelText += " · speed-up LoRA failed, Fast runs 20 full steps";
   }
   els.status.innerHTML = `${gpuText}<br>${modelText}`;
 }
@@ -73,26 +85,126 @@ function renderStatus() {
 function renderModel() {
   const m = spec();
   if (!m) return;
-  const d = effectiveDefaults(m);
+  // Models with a single setting run "fast"; going back to one with both restores the saved choice.
+  if (!m.has_best && state.preset === "best") setPreset("fast", false);
+  else if (m.has_best && state.preset !== store.get("preset", "best")) setPreset(store.get("preset", "best"), false);
+  const d = presetDefaults(m);
   els.modelInfo.innerHTML = `${esc(m.description)}<br><b>License:</b> ${esc(m.license)} · <b>Download:</b> ${esc(m.download)} (first use)`;
   els.steps.placeholder = d.steps ? `auto (${d.steps})` : "auto";
   els.guidance.placeholder = `auto (${d.guidance})`;
   els.negWrap.hidden = !m.supports_negative;
+  els.presetRow.hidden = !m.has_best;
+  els.presetHint.textContent = state.preset === "best"
+    ? `Full model, ${d.steps || "40"} steps. Most realistic; takes a few minutes per edit.`
+    : `${d.steps}-step draft. Good for trying ideas, but less realistic: use Best for the final photo.`;
   els.refsRow.hidden = m.max_refs === 0;
   while (state.refs.length > m.max_refs) removeRef(state.refs.length - 1);
   els.addRef.disabled = state.refs.length >= m.max_refs;
 }
 
-// ---------- input images ----------
+function setPreset(name, save = true) {
+  state.preset = name === "best" ? "best" : "fast";
+  for (const b of presetButtons) b.setAttribute("aria-checked", String(b.dataset.preset === state.preset));
+  if (save) store.set("preset", state.preset);
+  if (state.info) renderModel();
+}
+for (const b of presetButtons) b.addEventListener("click", () => setPreset(b.dataset.preset));
+
+// ---------- input photo & painting ----------
 
 function setInput(blob) {
   if (!blob || !blob.type.startsWith("image/")) return showError("That file is not an image.");
-  state.input = { blob, url: URL.createObjectURL(blob) };
-  els.inputPreview.src = state.input.url;
-  els.inputPreview.hidden = false;
+  const url = URL.createObjectURL(blob);
+  els.inputPreview.onload = () => {
+    state.input = { blob, url, width: els.inputPreview.naturalWidth, height: els.inputPreview.naturalHeight };
+    resizePaint();
+  };
+  els.inputPreview.src = url;
+  state.input = { blob, url, width: 0, height: 0 };
+  state.strokes = [];
+  els.paintWrap.hidden = false;
+  els.paintBar.hidden = false;
   els.dropHint.hidden = true;
   hideError();
-  if (!state.current) showImage(state.input.url, false);
+  hideNotice();
+  if (!state.current) showImage(url, false);
+}
+
+function setPainting(on) {
+  state.painting = on;
+  els.paintToggle.setAttribute("aria-pressed", String(on));
+  els.paintToggle.textContent = on ? "Done painting" : (state.strokes.length ? "Edit painted area" : "Paint area to change");
+  els.paintTools.hidden = !on;
+  els.paintHint.hidden = !on && !state.strokes.length;
+  els.paint.classList.toggle("active", on);
+  els.drop.classList.toggle("painting", on);
+}
+
+function resizePaint() {
+  const r = els.inputPreview.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  els.paint.width = Math.max(1, Math.round(r.width * dpr));
+  els.paint.height = Math.max(1, Math.round(r.height * dpr));
+  drawStrokes(els.paint.getContext("2d"), els.paint.width, els.paint.height, "rgba(255, 70, 90, 1)");
+}
+
+function drawStrokes(ctx, w, h, color) {
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = ctx.fillStyle = color;
+  ctx.lineCap = ctx.lineJoin = "round";
+  for (const s of state.strokes) {
+    const lw = s.r * 2 * w;
+    if (s.pts.length === 1) {
+      ctx.beginPath();
+      ctx.arc(s.pts[0][0] * w, s.pts[0][1] * h, lw / 2, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    s.pts.forEach(([x, y], i) => (i ? ctx.lineTo(x * w, y * h) : ctx.moveTo(x * w, y * h)));
+    ctx.stroke();
+  }
+}
+
+function paintPoint(e) {
+  const r = els.paint.getBoundingClientRect();
+  return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))];
+}
+
+els.paint.addEventListener("pointerdown", (e) => {
+  if (!state.painting) return;
+  e.preventDefault();
+  e.stopPropagation();
+  els.paint.setPointerCapture(e.pointerId);
+  state.strokes.push({ r: Number(els.brush.value) / 100 / 2, pts: [paintPoint(e)] });
+  resizePaint();
+});
+els.paint.addEventListener("pointermove", (e) => {
+  if (!state.painting || !els.paint.hasPointerCapture(e.pointerId)) return;
+  state.strokes[state.strokes.length - 1].pts.push(paintPoint(e));
+  resizePaint();
+});
+els.paint.addEventListener("click", (e) => { if (state.painting) e.stopPropagation(); });
+els.paintToggle.addEventListener("click", () => setPainting(!state.painting));
+els.paintUndo.addEventListener("click", () => { state.strokes.pop(); resizePaint(); });
+els.paintClear.addEventListener("click", () => { state.strokes = []; resizePaint(); });
+els.changeImage.addEventListener("click", () => els.file.click());
+window.addEventListener("resize", () => { if (state.input) resizePaint(); });
+
+function maskBlob() {
+  if (!state.strokes.length || !state.input?.width) return Promise.resolve(null);
+  const scale = Math.min(1, 2048 / Math.max(state.input.width, state.input.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(state.input.width * scale);
+  c.height = Math.round(state.input.height * scale);
+  const ctx = c.getContext("2d");
+  drawStrokes(ctx, c.width, c.height, "#fff");
+  // White strokes on black: fill the background underneath what was drawn.
+  ctx.globalCompositeOperation = "destination-over";
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, c.width, c.height);
+  return new Promise((resolve) => c.toBlob(resolve, "image/png"));
 }
 
 function addRef(blob) {
@@ -112,17 +224,19 @@ function renderRefs() {
   els.refs.replaceChildren(...state.refs.map((r, i) => {
     const div = document.createElement("div");
     div.className = "ref";
-    div.innerHTML = `<img alt="Reference image ${i + 2}" src="${r.url}"><span>image ${i + 2}</span><button type="button" title="Remove">×</button>`;
+    div.innerHTML = `<img alt="Extra image ${i + 2}" src="${r.url}"><span>image ${i + 2}</span><button type="button" title="Remove">×</button>`;
     div.querySelector("button").onclick = () => removeRef(i);
     return div;
   }));
   els.addRef.disabled = state.refs.length >= (spec()?.max_refs ?? 0);
-  $("refsHint").hidden = state.refs.length === 0;
+  els.refsHint.hidden = state.refs.length === 0;
 }
 
-els.drop.addEventListener("click", () => els.file.click());
-els.drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); els.file.click(); } });
-els.file.addEventListener("change", () => { if (els.file.files[0]) setInput(els.file.files[0]); els.file.value = ""; });
+els.drop.addEventListener("click", () => { if (!state.painting) els.file.click(); });
+els.drop.addEventListener("keydown", (e) => {
+  if (!state.painting && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); els.file.click(); }
+});
+els.file.addEventListener("change", () => { if (els.file.files[0]) setInput(els.file.files[0]); els.file.value = ""; setPainting(false); });
 els.addRef.addEventListener("click", () => els.refFile.click());
 els.refFile.addEventListener("change", () => { for (const f of els.refFile.files) addRef(f); els.refFile.value = ""; });
 
@@ -134,7 +248,7 @@ for (const ev of ["dragleave", "drop"]) {
 }
 els.drop.addEventListener("drop", (e) => {
   const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/"));
-  if (files[0]) setInput(files[0]);
+  if (files[0]) { setInput(files[0]); setPainting(false); }
   for (const f of files.slice(1)) addRef(f);
 });
 // Dropping elsewhere on the page should not navigate away.
@@ -146,6 +260,7 @@ document.addEventListener("paste", (e) => {
   if (!item) return;
   e.preventDefault();
   setInput(item.getAsFile());
+  setPainting(false);
 });
 
 // ---------- running edits ----------
@@ -153,15 +268,23 @@ document.addEventListener("paste", (e) => {
 async function run() {
   if (state.jobId) return;
   hideError();
-  if (!state.input) return showError("Choose an image to edit first.");
+  hideNotice();
+  if (!state.input) return showError("Choose a photo to edit first.");
   const text = els.instructions.value.trim();
   if (!text) { els.instructions.focus(); return showError("Write what you want changed."); }
+  if (state.painting) setPainting(false);
 
   const form = new FormData();
   form.append("image", state.input.blob, "image");
   state.refs.forEach((r, i) => form.append("refs", r.blob, `ref${i + 1}`));
+  const mask = await maskBlob();
+  if (mask) form.append("mask", mask, "mask.png");
   form.append("instructions", text);
   form.append("step_by_step", els.stepByStep.checked ? "true" : "false");
+  form.append("keep_untouched", els.keepRest.checked ? "true" : "false");
+  form.append("realism", els.realism.checked ? "true" : "false");
+  form.append("zoom", els.zoom.checked ? "true" : "false");
+  form.append("preset", spec()?.has_best ? state.preset : "fast");
   form.append("model", els.model.value);
   form.append("quant", els.quant.value);
   form.append("megapixels", els.size.value);
@@ -191,7 +314,7 @@ async function poll(id, sourceUrl, seen) {
   try {
     const res = await fetch(`/api/jobs/${id}`);
     job = await res.json();
-    if (!res.ok) throw new Error(job.detail || res.statusText);
+    if (!res.ok) throw new Error(detailText(job.detail) || res.statusText);
   } catch (err) {
     // The server may be busy loading a model; keep trying.
     showProgress(`Waiting for the server… (${err.message || err})`, null);
@@ -205,6 +328,9 @@ async function poll(id, sourceUrl, seen) {
     sourceUrl = r.url;
     addHistory(item);
     select(item);
+    if (r.mode === "unchanged") {
+      showNotice("The model did not visibly change the photo. Try rephrasing the instruction, a different seed, or Best quality.");
+    }
   }
   seen = job.results.length;
 
@@ -217,7 +343,7 @@ async function poll(id, sourceUrl, seen) {
     return;
   }
   const label = job.state === "queued" ? "Waiting for the GPU…" : job.message;
-  showProgress(label, job.state === "running" || job.fraction !== null ? job.fraction : null);
+  showProgress(label, job.fraction);
   setTimeout(() => poll(id, sourceUrl, seen), job.state === "running" ? 400 : 800);
 }
 
@@ -248,9 +374,10 @@ function showProgress(text, fraction) {
 }
 
 function hideProgress() { els.progress.hidden = true; }
-
 function showError(msg) { els.error.textContent = msg; els.error.hidden = false; }
 function hideError() { els.error.hidden = true; }
+function showNotice(msg) { els.notice.textContent = msg; els.notice.hidden = false; }
+function hideNotice() { els.notice.hidden = true; }
 
 els.run.addEventListener("click", run);
 els.cancel.addEventListener("click", cancel);
@@ -265,7 +392,7 @@ function showImage(url, isResult) {
   els.view.hidden = false;
   els.empty.hidden = true;
   if (!isResult) {
-    els.meta.textContent = "Original image";
+    els.meta.textContent = "Original photo";
     for (const b of [els.compare, els.useAsInput]) b.disabled = true;
     els.download.classList.add("disabled");
   }
@@ -275,9 +402,12 @@ function select(item) {
   state.current = item;
   showImage(item.url, true);
   const parts = [`${item.width}×${item.height}`];
+  if (item.mode === "composited") parts.push(`${Math.max(0.1, item.changed * 100).toFixed(1)}% of the photo changed`);
+  else if (item.mode === "full") parts.push("whole picture changed");
+  if (item.zoom) parts.push(`close-up at ${item.zoom}× detail`);
   if (item.seed !== undefined && item.seed !== null) parts.push(`seed ${item.seed}`);
   if (item.seconds) parts.push(`${item.seconds} s`);
-  if (item.instruction) parts.push(`“${item.instruction.length > 80 ? item.instruction.slice(0, 77) + "…" : item.instruction}”`);
+  if (item.instruction) parts.push(`“${item.instruction.length > 70 ? item.instruction.slice(0, 67) + "…" : item.instruction}”`);
   els.meta.textContent = parts.join(" · ");
   els.compare.disabled = !item.source;
   els.useAsInput.disabled = false;
@@ -293,25 +423,23 @@ function thumb(item) {
   b.className = "thumb";
   b.dataset.url = item.url;
   b.title = item.instruction || item.name;
-  b.innerHTML = `<img loading="lazy" alt="" src="${item.url}">`;
+  b.innerHTML = `<img loading="lazy" alt="" src="${item.thumb || item.url}">`;
   b.onclick = () => select(item);
   return b;
 }
 
 function addHistory(item) {
-  state.history.unshift(item);
   els.history.prepend(thumb(item));
 }
 
 async function loadHistory() {
   try {
     const items = await (await fetch("/api/history")).json();
-    state.history = items;
     els.history.replaceChildren(...items.map(thumb));
   } catch { /* not important */ }
 }
 
-// Hold to compare with the image the result was made from.
+// Hold to compare with the photo the result was made from.
 function compareOn(e) {
   if (!state.current?.source) return;
   e.preventDefault();
@@ -335,6 +463,7 @@ els.useAsInput.addEventListener("click", async () => {
   if (!state.current) return;
   const blob = await (await fetch(state.current.url)).blob();
   setInput(blob);
+  setPainting(false);
   els.instructions.focus();
   els.instructions.select();
 });
@@ -345,6 +474,9 @@ els.model.addEventListener("change", () => { store.set("model", els.model.value)
 els.quant.addEventListener("change", () => store.set("quant", els.quant.value));
 els.size.addEventListener("change", () => store.set("size", els.size.value));
 els.stepByStep.addEventListener("change", () => store.set("stepByStep", els.stepByStep.checked));
+els.keepRest.addEventListener("change", () => store.set("keepRest", els.keepRest.checked));
+els.realism.addEventListener("change", () => store.set("realism", els.realism.checked));
+els.zoom.addEventListener("change", () => store.set("zoom", els.zoom.checked));
 els.reuseSeed.addEventListener("click", () => { if (state.current?.seed != null) els.seed.value = state.current.seed; });
 els.randomSeed.addEventListener("click", () => { els.seed.value = ""; });
 els.unload.addEventListener("click", async () => {

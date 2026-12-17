@@ -15,10 +15,15 @@ class LoraSpec:
 
     repo: str
     filename: str
-    steps: int
-    guidance: float
     # The distilled LoRA was trained with a fixed flow shift; None keeps the model's scheduler.
     shift: float | None = None
+
+
+@dataclass(frozen=True)
+class Preset:
+    steps: int | None  # None: the pipeline's own default schedule
+    guidance: float
+    use_lora: bool = False
 
 
 @dataclass(frozen=True)
@@ -29,8 +34,8 @@ class ModelSpec:
     pipeline_cls: str  # diffusers pipeline class
     transformer_cls: str  # diffusers model class of the diffusion transformer
     text_encoder_cls: str  # transformers class of the text/vision encoder
-    steps: int | None  # None: the pipeline's own default schedule
-    guidance: float
+    fast: Preset
+    best: Preset | None  # None: the model has no slower, higher-quality mode
     guidance_param: str  # keyword the pipeline uses for guidance
     supports_negative: bool
     max_refs: int  # extra reference images besides the main one
@@ -50,13 +55,13 @@ MODELS: dict[str, ModelSpec] = {
     for m in [
         ModelSpec(
             key="qwen-image-edit-2511",
-            label="Qwen-Image-Edit-2511 (Lightning, 4 steps)",
+            label="Qwen-Image-Edit-2511 (recommended for people)",
             repo="Qwen/Qwen-Image-Edit-2511",
             pipeline_cls="QwenImageEditPlusPipeline",
             transformer_cls="QwenImageTransformer2DModel",
             text_encoder_cls="Qwen2_5_VLForConditionalGeneration",
-            steps=40,
-            guidance=4.0,
+            fast=Preset(steps=4, guidance=1.0, use_lora=True),
+            best=Preset(steps=30, guidance=4.0),
             guidance_param="true_cfg_scale",
             supports_negative=True,
             max_refs=2,
@@ -64,15 +69,13 @@ MODELS: dict[str, ModelSpec] = {
             license="Apache-2.0",
             download="~59 GB",
             description=(
-                "Best all-round instruction editor. 20B model run in 4-bit, with the "
-                "Lightning LoRA so an edit takes 4 steps. Keeps faces and text consistent."
+                "Best for photos of people: keeps faces, bodies and text consistent. 20B model run "
+                "in 4-bit. Fast uses the 4-step Lightning LoRA; Best runs the full model (much slower)."
             ),
             transformer_skip_modules=("transformer_blocks.0.img_mod",),
             lora=LoraSpec(
                 repo="lightx2v/Qwen-Image-Edit-2511-Lightning",
                 filename="Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
-                steps=4,
-                guidance=1.0,
                 shift=3.0,
             ),
             tags=("default",),
@@ -84,8 +87,8 @@ MODELS: dict[str, ModelSpec] = {
             pipeline_cls="QwenImage21Pipeline",
             transformer_cls="QwenImage21Transformer2DModel",
             text_encoder_cls="Qwen3VLForConditionalGeneration",
-            steps=None,
-            guidance=1.0,
+            fast=Preset(steps=20, guidance=1.0),
+            best=Preset(steps=None, guidance=1.0),
             guidance_param="true_cfg_scale",
             supports_negative=True,
             max_refs=3,
@@ -94,7 +97,7 @@ MODELS: dict[str, ModelSpec] = {
             download="~31 GB",
             description=(
                 "Newest Qwen image model: one 7B model for editing and generation, "
-                "with multi-image editing. No step-distilled version, so it is slower per edit."
+                "with multi-image editing. Fits fully on a 16 GB GPU."
             ),
         ),
         ModelSpec(
@@ -104,8 +107,8 @@ MODELS: dict[str, ModelSpec] = {
             pipeline_cls="Flux2KleinPipeline",
             transformer_cls="Flux2Transformer2DModel",
             text_encoder_cls="Qwen3ForCausalLM",
-            steps=4,
-            guidance=1.0,
+            fast=Preset(steps=4, guidance=1.0),
+            best=None,
             guidance_param="guidance_scale",
             supports_negative=False,
             max_refs=3,
@@ -124,8 +127,8 @@ MODELS: dict[str, ModelSpec] = {
             pipeline_cls="Flux2KleinPipeline",
             transformer_cls="Flux2Transformer2DModel",
             text_encoder_cls="Qwen3ForCausalLM",
-            steps=4,
-            guidance=1.0,
+            fast=Preset(steps=4, guidance=1.0),
+            best=None,
             guidance_param="guidance_scale",
             supports_negative=False,
             max_refs=3,
@@ -144,7 +147,7 @@ MODELS: dict[str, ModelSpec] = {
 DEFAULT_MODEL = "qwen-image-edit-2511"
 
 QUANT_MODES: dict[str, str] = {
-    "auto": "Auto (recommended for the model)",
+    "auto": "Auto (recommended)",
     "nf4": "4-bit: least VRAM",
     "int8": "8-bit: closer to full quality, slower",
     "bf16": "Full precision: needs 24 GB+ VRAM or lots of RAM",
@@ -157,12 +160,22 @@ def resolve_quant(spec: ModelSpec, quant: str) -> str:
     return spec.default_quant if quant == "auto" else quant
 
 
-def model_defaults(spec: ModelSpec, lora_active: bool | None = None) -> dict:
-    """Steps and guidance the UI should show for a model.
+def get_preset(spec: ModelSpec, name: str, lora_active: bool | None = None) -> Preset:
+    """The preset to run. lora_active=None means "not loaded yet": assume the LoRA will load."""
+    preset = spec.best if name == "best" and spec.best is not None else spec.fast
+    if preset.use_lora and (spec.lora is None or lora_active is False):
+        # Without the speed-up LoRA, "fast" falls back to the full model with fewer steps.
+        base = spec.best or preset
+        return Preset(steps=20, guidance=base.guidance)
+    return preset
 
-    lora_active=None means "not loaded yet": assume the LoRA will load.
-    """
-    use_lora = spec.lora is not None and lora_active is not False
-    if use_lora:
-        return {"steps": spec.lora.steps, "guidance": spec.lora.guidance}
-    return {"steps": spec.steps, "guidance": spec.guidance}
+
+def model_defaults(spec: ModelSpec, lora_active: bool | None = None) -> dict:
+    """Steps and guidance per preset, for the UI."""
+    out = {}
+    for name in ("fast", "best"):
+        if name == "best" and spec.best is None:
+            continue
+        p = get_preset(spec, name, lora_active)
+        out[name] = {"steps": p.steps, "guidance": p.guidance}
+    return out

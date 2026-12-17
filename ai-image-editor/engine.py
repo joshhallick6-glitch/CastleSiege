@@ -15,11 +15,17 @@ from typing import Callable
 
 from PIL import Image
 
-from models import MODELS, ModelSpec, model_defaults, resolve_quant
+from models import MODELS, ModelSpec, get_preset, model_defaults, resolve_quant
 
 log = logging.getLogger("editor.engine")
 
 GiB = 1024**3
+
+# Steers the full-quality (guided) mode away from the usual tells of generated photos.
+PHOTO_NEGATIVE = (
+    "cartoon, anime, illustration, painting, CGI, 3d render, plastic skin, waxy skin, airbrushed, "
+    "oversmoothed, blurry, low quality, jpeg artifacts, deformed, bad anatomy, extra fingers, extra limbs"
+)
 
 # Files never needed by the diffusers pipelines (other formats, docs).
 IGNORE_PATTERNS = ["*.bin", "*.pt", "*.pth", "*.ckpt", "*.msgpack", "*.onnx", "*.gguf", "*.h5", "*.md", "*.png", "*.jpg"]
@@ -160,6 +166,7 @@ class Engine:
         self.quant: str | None = None
         self.placement: str | None = None
         self.lora_active: bool | None = None
+        self._schedulers: dict = {}
 
     # ---- info -------------------------------------------------------------------------------
 
@@ -200,6 +207,7 @@ class Engine:
         self.quant = None
         self.placement = None
         self.lora_active = None
+        self._schedulers = {}
         gc.collect()
         self.torch.cuda.empty_cache()
 
@@ -247,8 +255,8 @@ class Engine:
             vram = torch.cuda.get_device_properties(0).total_memory
             if estimate > vram:
                 raise UserError(
-                    f"{spec.label} needs about {estimate / GiB:.0f} GB of VRAM at this quality setting and your "
-                    f"GPU has {vram / GiB:.0f} GB. Pick the 4-bit (or Auto) quality setting."
+                    f"{spec.label} needs about {estimate / GiB:.0f} GB of VRAM at this precision setting and your "
+                    f"GPU has {vram / GiB:.0f} GB. Pick the 4-bit (or Auto) precision setting."
                 )
 
         report("Loading text encoder…", None)
@@ -302,9 +310,10 @@ class Engine:
             report("Applying speed-up LoRA…", None)
             pipe.load_lora_weights(os.path.dirname(file), weight_name=os.path.basename(file), adapter_name="speed")
         except Exception as e:
-            log.warning("Could not load the LoRA %s (%s). Falling back to the full %s-step schedule.",
-                        lora.repo, e, spec.steps)
+            log.warning("Could not load the LoRA %s (%s). Fast mode will run the full model with fewer steps.",
+                        lora.repo, e)
             return False
+        self._schedulers = {"base": pipe.scheduler, "lora": pipe.scheduler}
         if lora.shift:
             # Lightning was distilled with a constant shift; mu = ln(shift) with exponential time shift.
             cfg = dict(pipe.scheduler.config)
@@ -313,7 +322,8 @@ class Engine:
                 shift_terminal=None, use_dynamic_shifting=True, time_shift_type="exponential",
                 base_image_seq_len=256, max_image_seq_len=8192,
             )
-            pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(cfg)
+            self._schedulers["lora"] = FlowMatchEulerDiscreteScheduler.from_config(cfg)
+        pipe.scheduler = self._schedulers["lora"]
         return True
 
     def _place(self, pipe, quantized: bool) -> str:
@@ -331,8 +341,8 @@ class Engine:
         if quantized and biggest > total_vram - 1 * GiB:
             name = max(sizes, key=sizes.get)
             raise UserError(
-                f"At this quality setting the {name} alone needs {biggest / GiB:.1f} GB of VRAM and your GPU "
-                f"has {total_vram / GiB:.1f} GB. Pick the 4-bit (or Auto) quality setting."
+                f"At this precision setting the {name} alone needs {biggest / GiB:.1f} GB of VRAM and your GPU "
+                f"has {total_vram / GiB:.1f} GB. Pick the 4-bit (or Auto) precision setting."
             )
 
         mode = self.offload
@@ -367,22 +377,34 @@ class Engine:
         images: list[Image.Image],
         prompt: str,
         *,
+        preset: str,
         negative_prompt: str,
         steps: int | None,
         guidance: float | None,
         seed: int,
-        megapixels: float,
+        size: tuple[int, int],
         on_step: Callable[[int, int], None],
         cancel: threading.Event,
     ) -> Image.Image:
+        """Run one edit. images[0] should already be resized to `size` (the output size), so the
+        output lines up pixel for pixel with it."""
         torch = self.torch
         spec, pipe = self.spec, self.pipe
         assert spec is not None and pipe is not None
-        defaults = model_defaults(spec, self.lora_active)
-        steps = steps or defaults["steps"]
-        guidance = defaults["guidance"] if guidance is None else guidance
+        chosen = get_preset(spec, preset, self.lora_active)
+        steps = steps or chosen.steps
+        guidance = chosen.guidance if guidance is None else guidance
 
-        width, height = target_size(images[0].size, megapixels)
+        if self.lora_active:
+            # Fast mode uses the speed-up LoRA and its schedule; Best mode runs the full model.
+            if chosen.use_lora:
+                pipe.enable_lora()
+                pipe.scheduler = self._schedulers["lora"]
+            else:
+                pipe.disable_lora()
+                pipe.scheduler = self._schedulers["base"]
+
+        width, height = size
 
         def callback(p, i, t, kwargs):
             on_step(i + 1, getattr(p, "_num_timesteps", steps or 0))
@@ -402,9 +424,10 @@ class Engine:
             kwargs["num_inference_steps"] = steps
         kwargs[spec.guidance_param] = guidance
         if spec.supports_negative and guidance > 1.0:
-            kwargs["negative_prompt"] = negative_prompt.strip() or " "
+            kwargs["negative_prompt"] = negative_prompt.strip() or PHOTO_NEGATIVE
         if spec.pipeline_cls == "QwenImage21Pipeline":
-            kwargs["output_resolution"] = int(round(1024 * math.sqrt(megapixels) / 32)) * 32
+            # Its condition images are resized to output_resolution**2 pixels; match the output size.
+            kwargs["output_resolution"] = int(round(math.sqrt(width * height)))
 
         try:
             result = pipe(**kwargs).images[0]
@@ -412,7 +435,7 @@ class Engine:
             gc.collect()
             torch.cuda.empty_cache()
             raise UserError(
-                "Ran out of GPU memory. Try a smaller output size, the 4-bit quality setting, "
+                "Ran out of GPU memory. Try a smaller output size, the 4-bit precision setting, "
                 "or close other programs that use the GPU."
             ) from e
         if cancel.is_set():

@@ -14,14 +14,29 @@
 
   <main>
     <section class="panel controls">
-      <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose an image to edit">
-        <img id="inputPreview" alt="Image to edit" hidden>
+      <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a photo to edit">
+        <div id="paintWrap" class="paint-wrap" hidden>
+          <img id="inputPreview" alt="Photo to edit">
+          <canvas id="paint" aria-label="Paint the area to change"></canvas>
+        </div>
         <div id="dropHint" class="drop-hint">
-          <strong>Drop an image here</strong>
+          <strong>Drop a photo here</strong>
           <span>or click to choose · paste with Ctrl+V</span>
         </div>
         <input type="file" id="file" accept="image/*" hidden>
       </div>
+
+      <div id="paintBar" class="paint-bar" hidden>
+        <button id="paintToggle" class="ghost small" type="button" aria-pressed="false">Paint area to change</button>
+        <span id="paintTools" class="paint-tools" hidden>
+          <label class="inline">Brush <input id="brush" type="range" min="1" max="15" value="5"></label>
+          <button id="paintUndo" class="ghost small" type="button">Undo</button>
+          <button id="paintClear" class="ghost small" type="button">Clear</button>
+        </span>
+        <button id="changeImage" class="ghost small" type="button">Change photo</button>
+      </div>
+      <p id="paintHint" class="hint" hidden>Optional. Paint over what should change (for example the jeans). Nothing
+        outside the painted area can change, and the painted part is edited at higher resolution.</p>
 
       <div id="refsRow" class="refs">
         <div class="refs-head">
@@ -29,16 +44,25 @@
           <button id="addRef" class="ghost small" type="button">+ Add</button>
         </div>
         <div id="refs" class="ref-list"></div>
-        <p id="refsHint" class="hint" hidden>Refer to them by number, e.g. “put the hat from image 2 on the man”.</p>
+        <p id="refsHint" class="hint" hidden>Refer to them by number, e.g. “put the shorts from image 2 on me”.</p>
         <input type="file" id="refFile" accept="image/*" multiple hidden>
       </div>
 
       <label for="instructions" class="label">Instructions</label>
-      <textarea id="instructions" rows="5" placeholder="Describe the edit, e.g.&#10;Replace the sky with a stormy sunset and add a lighthouse on the cliff"></textarea>
+      <textarea id="instructions" rows="4" placeholder="Describe the change, e.g.&#10;Swap out my jeans for khaki shorts"></textarea>
+      <label class="check"><input type="checkbox" id="keepRest" checked> Keep the rest of the photo untouched (full resolution)</label>
       <label class="check"><input type="checkbox" id="stepByStep"> Apply each line as a separate edit, in order</label>
 
+      <div id="presetRow" class="preset-row">
+        <div class="seg" role="radiogroup" aria-label="Speed or quality">
+          <button type="button" role="radio" data-preset="fast" aria-checked="true">Fast</button>
+          <button type="button" role="radio" data-preset="best" aria-checked="false">Best quality</button>
+        </div>
+        <span id="presetHint" class="hint"></span>
+      </div>
+
       <div class="actions">
-        <button id="run" class="primary" type="button">Edit image <kbd>Ctrl ↵</kbd></button>
+        <button id="run" class="primary" type="button">Edit photo <kbd>Ctrl ↵</kbd></button>
         <button id="cancel" class="ghost" type="button" hidden>Cancel</button>
       </div>
 
@@ -47,16 +71,18 @@
         <label class="label" for="model">Model</label>
         <select id="model"></select>
         <p id="modelInfo" class="hint"></p>
+        <label class="check"><input type="checkbox" id="realism" checked> Add a photorealism hint to instructions</label>
+        <label class="check"><input type="checkbox" id="zoom" checked> Zoom in on the changed area for more detail (adds a quick first pass)</label>
         <div class="grid">
           <div>
-            <label class="label" for="quant">Quality</label>
+            <label class="label" for="quant">Precision</label>
             <select id="quant"></select>
           </div>
           <div>
-            <label class="label" for="size">Output size</label>
+            <label class="label" for="size">Model resolution</label>
             <select id="size">
               <option value="0.5">0.5 MP (faster)</option>
-              <option value="1" selected>1 MP</option>
+              <option value="1" selected>1 MP (recommended)</option>
               <option value="1.5">1.5 MP</option>
               <option value="2">2 MP (needs more VRAM)</option>
             </select>
@@ -80,7 +106,7 @@
         </div>
         <div id="negWrap">
           <label class="label" for="negative">Negative prompt</label>
-          <input id="negative" type="text" placeholder="what to avoid (used when guidance is above 1)">
+          <input id="negative" type="text" placeholder="what to avoid (Best quality mode; has a photo default)">
         </div>
         <button id="unload" class="ghost small" type="button">Unload model to free VRAM</button>
       </details>
@@ -88,8 +114,8 @@
 
     <section class="panel viewer">
       <div id="stage" class="stage">
-        <img id="view" alt="Edited image" hidden>
-        <div id="empty" class="empty">Your edited image will appear here.</div>
+        <img id="view" alt="Edited photo" hidden>
+        <div id="empty" class="empty">Your edited photo will appear here.</div>
         <div id="progress" class="progress" hidden>
           <div class="bar"><div id="barFill"></div></div>
           <div id="progressText"></div>
@@ -104,6 +130,7 @@
           <a id="download" class="button ghost small disabled" download>Download</a>
         </div>
       </div>
+      <div id="notice" class="notice" hidden></div>
       <div id="error" class="error" hidden></div>
       <h2 class="label history-title">History <small>saved in the outputs folder</small></h2>
       <div id="history" class="history"></div>
