@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Image Editor</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Image Editor</h1>
+    <div id="status" class="status">Connecting…</div>
+  </header>
+
+  <main>
+    <section class="panel controls">
+      <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose an image to edit">
+        <img id="inputPreview" alt="Image to edit" hidden>
+        <div id="dropHint" class="drop-hint">
+          <strong>Drop an image here</strong>
+          <span>or click to choose · paste with Ctrl+V</span>
+        </div>
+        <input type="file" id="file" accept="image/*" hidden>
+      </div>
+
+      <div id="refsRow" class="refs">
+        <div class="refs-head">
+          <span class="label">Extra images <small>(optional)</small></span>
+          <button id="addRef" class="ghost small" type="button">+ Add</button>
+        </div>
+        <div id="refs" class="ref-list"></div>
+        <p id="refsHint" class="hint" hidden>Refer to them by number, e.g. “put the hat from image 2 on the man”.</p>
+        <input type="file" id="refFile" accept="image/*" multiple hidden>
+      </div>
+
+      <label for="instructions" class="label">Instructions</label>
+      <textarea id="instructions" rows="5" placeholder="Describe the edit, e.g.&#10;Replace the sky with a stormy sunset and add a lighthouse on the cliff"></textarea>
+      <label class="check"><input type="checkbox" id="stepByStep"> Apply each line as a separate edit, in order</label>
+
+      <div class="actions">
+        <button id="run" class="primary" type="button">Edit image <kbd>Ctrl ↵</kbd></button>
+        <button id="cancel" class="ghost" type="button" hidden>Cancel</button>
+      </div>
+
+      <details id="settings">
+        <summary>Settings</summary>
+        <label class="label" for="model">Model</label>
+        <select id="model"></select>
+        <p id="modelInfo" class="hint"></p>
+        <div class="grid">
+          <div>
+            <label class="label" for="quant">Quality</label>
+            <select id="quant"></select>
+          </div>
+          <div>
+            <label class="label" for="size">Output size</label>
+            <select id="size">
+              <option value="0.5">0.5 MP (faster)</option>
+              <option value="1" selected>1 MP</option>
+              <option value="1.5">1.5 MP</option>
+              <option value="2">2 MP (needs more VRAM)</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="steps">Steps</label>
+            <input id="steps" type="number" min="1" max="150" placeholder="auto">
+          </div>
+          <div>
+            <label class="label" for="guidance">Guidance</label>
+            <input id="guidance" type="number" min="0" max="20" step="0.5" placeholder="auto">
+          </div>
+          <div class="span2">
+            <label class="label" for="seed">Seed</label>
+            <div class="row">
+              <input id="seed" type="number" min="-1" placeholder="random">
+              <button id="reuseSeed" class="ghost small" type="button" title="Use the seed of the image shown">Use last</button>
+              <button id="randomSeed" class="ghost small" type="button" title="Random seed every time">Random</button>
+            </div>
+          </div>
+        </div>
+        <div id="negWrap">
+          <label class="label" for="negative">Negative prompt</label>
+          <input id="negative" type="text" placeholder="what to avoid (used when guidance is above 1)">
+        </div>
+        <button id="unload" class="ghost small" type="button">Unload model to free VRAM</button>
+      </details>
+    </section>
+
+    <section class="panel viewer">
+      <div id="stage" class="stage">
+        <img id="view" alt="Edited image" hidden>
+        <div id="empty" class="empty">Your edited image will appear here.</div>
+        <div id="progress" class="progress" hidden>
+          <div class="bar"><div id="barFill"></div></div>
+          <div id="progressText"></div>
+        </div>
+        <div id="compareTag" class="compare-tag" hidden>Original</div>
+      </div>
+      <div class="toolbar">
+        <span id="meta" class="meta"></span>
+        <div class="buttons">
+          <button id="compare" class="ghost small" type="button" disabled>Hold to compare</button>
+          <button id="useAsInput" class="ghost small" type="button" disabled>Keep editing this</button>
+          <a id="download" class="button ghost small disabled" download>Download</a>
+        </div>
+      </div>
+      <div id="error" class="error" hidden></div>
+      <h2 class="label history-title">History <small>saved in the outputs folder</small></h2>
+      <div id="history" class="history"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

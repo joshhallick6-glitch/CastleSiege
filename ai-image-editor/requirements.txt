@@ -1,0 +1,12 @@
+# PyTorch is installed separately by install_torch.py (CUDA build for RTX 50-series).
+diffusers>=0.43.0
+transformers>=5.20.0
+accelerate>=1.13.0
+bitsandbytes>=0.48.0
+peft>=0.17.0
+huggingface_hub>=1.0
+safetensors>=0.6
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9
+pillow>=10.0
